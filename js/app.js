@@ -312,17 +312,18 @@
         const r = await call('item', { id }); const it = r.item; const c = it.citation;
         const page = /^\d/.test(String(c.page)) ? 'p. ' + c.page : String(c.page);
         return [btn('← All items', () => dashboard('items'), 'ghost back'), h('section', { class: 'card' },
-          h('p', { class: 'kicker' }, it.id + ' · ' + it.topic + (it.form ? ' · ' + it.form : '')), h('h2', null, it.stem),
+          h('p', { class: 'kicker' }, it.id + ' · ' + it.topic + (it.form ? ' · old label ' + it.form : '')), h('h2', null, it.stem),
           h('ol', { class: 'olist' }, it.options.map((o, k) => h('li', { class: k === it.key ? 'correct' : null }, o, k === it.key ? ' (correct)' : ''))),
+          it.conflictsWith ? h('p', { class: 'muted small' }, 'Conflicts with: ' + it.conflictsWith.join(', ')) : null,
           h('h3', null, 'Teaching'), h('p', null, it.teaching),
           h('h3', null, 'Rationale'), h('p', null, it.rationale),
-          h('h3', null, 'Source'), h('p', null, c.doc + ' · ' + c.section + ' · ' + page + (c.bookPage != null ? ' (book p. ' + c.bookPage + ')' : '')),
+          h('h3', null, 'Source'), h('p', null, c.doc + ' · ' + (c.chapter && c.chapter !== c.section ? c.chapter + ' · ' : '') + c.section + ' · ' + page + (c.bookPage != null ? ' (book p. ' + c.bookPage + ')' : '')),
           h('p', { class: 'excerpt' }, c.excerpt),
           h('p', { class: 'muted small' }, 'Correct ' + r.correct + ' of ' + r.seen + ' times.'))];
       }
       const r = await call('listItems');
       return [h('h2', null, 'Question items'), h('p', { class: 'muted small' }, 'Bank ' + me.bank.version + ' · ' + r.items.length + ' items'),
-        h('ul', { class: 'list card' }, r.items.map((it) => h('li', null, h('button', { type: 'button', class: 'item-link', onclick: (e) => run(e.currentTarget, () => dashboard('items', it.id)) }, it.stem, h('span', { class: 'sub' }, it.id + ' · ' + it.topic + (it.form ? ' · ' + it.form : ''))))))];
+        h('ul', { class: 'list card' }, r.items.map((it) => h('li', null, h('button', { type: 'button', class: 'item-link', onclick: (e) => run(e.currentTarget, () => dashboard('items', it.id)) }, it.stem, h('span', { class: 'sub' }, it.id + ' · ' + it.topic + (it.form ? ' · old label ' + it.form : '') + (it.conflictsWith ? ' · conflicts with ' + it.conflictsWith.join(', ') : ''))))))];
     },
     async access(editEmail) {
       const { users, pending = [] } = await call('listUsers');
