@@ -1,6 +1,5 @@
-/* Production client configuration for Maieutix. Placeholders must be filled before any deployment.
-   Planned site: https://vickn3sh.github.io/maieutix/ (OAuth JavaScript origin: https://vickn3sh.github.io).
-   Suggested private server repo: maieutix-server. */
+/* Production client configuration for Maieutix.
+   Site: https://vickn3sh.github.io/maieutix/ (OAuth JavaScript origin: https://vickn3sh.github.io). */
 window.CS_CONFIG = {
   version: '0.1',
   mode: 'live',
