@@ -17,6 +17,14 @@
 
   /* Small display helpers. The server remains the authority for every rule. */
   const LOG_LABELS = { assisted: 'Assisted', supervised: 'Supervised', 'independent-observed': 'Independent under observation' };
+  const ROLE_LABELS = { mo: 'Medical Officer', supervisor: 'Supervisor', admin: 'Administrator', pending: 'Pending' };
+  const roleLabel = (r) => (Object.prototype.hasOwnProperty.call(ROLE_LABELS, r) ? ROLE_LABELS[r] : String(r));
+  const NOTE_MAX = 140;
+  function cleanNote(s) {
+    const raw = String(s == null ? '' : s);
+    if (raw.length > NOTE_MAX) throw new Error('The note can be at most ' + NOTE_MAX + ' characters.');
+    return raw.normalize('NFC').replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, NOTE_MAX);
+  }
   const isDate = (s) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s);
   function checkDates(start, end) {
     if (!isDate(start) || !isDate(end)) return 'start and end must be YYYY-MM-DD dates';
@@ -59,6 +67,6 @@
     };
     return client;
   }
-  root.CSClient = { resolveMode, isLocalHost, acceptsToken, createClient, LOG_LABELS, checkDates, showDummyBanner };
+  root.CSClient = { resolveMode, isLocalHost, acceptsToken, createClient, LOG_LABELS, ROLE_LABELS, roleLabel, NOTE_MAX, cleanNote, checkDates, showDummyBanner };
   if (typeof module !== 'undefined' && module.exports) module.exports = root.CSClient;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

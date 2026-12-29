@@ -53,7 +53,7 @@
     const err = msg ? h('div', { class: 'error', role: 'alert' }, msg) : null;
     if (client.mode === 'mock' && C.isLocalHost(location.hostname)) {
       const users = client.demoInfo.users;
-      const sel = h('select', { id: 'mock-user' }, users.map((u) => h('option', { value: u.email }, u.name + ' (' + u.role + ')')), (client.demoInfo.outsider ? h('option', { value: client.demoInfo.outsider }, 'Someone not on the list') : null));
+      const sel = h('select', { id: 'mock-user' }, users.map((u) => h('option', { value: u.email }, u.name + ' (' + C.roleLabel(u.role) + ')')), (client.demoInfo.outsider ? h('option', { value: client.demoInfo.outsider }, 'Someone not on the list') : null));
       render('signin', intro, err, h('section', { class: 'card mock-card' },
         h('p', { class: 'tag' }, 'LOCAL MOCK sign-in'),
         h('p', { class: 'muted' }, 'The deployed app uses Google sign-in. This picker only exists on the local demo.'),
@@ -62,7 +62,7 @@
         btn('Reset demo data', async () => { client.reset(); location.reload(); }, 'ghost')));
     } else if (client.mode === 'live') {
       const slot = h('div', { class: 'gsi' });
-      render('signin', intro, err, h('section', { class: 'card' }, h('h2', null, 'Sign in'), h('p', { class: 'muted' }, 'Use the Google account your supervisor added to the access list.'), slot));
+      render('signin', intro, err, h('section', { class: 'card' }, h('h2', null, 'Sign in'), h('p', { class: 'muted' }, 'Use the Google account your supervisor added to the access list, or sign in to request access.'), slot));
       const init = () => { window.google.accounts.id.initialize({ client_id: cfg.googleClientId, callback: (r) => completeSignIn(r.credential), auto_select: false }); window.google.accounts.id.renderButton(slot, { theme: 'outline', size: 'large', text: 'signin_with', width: 280 }); };
       if (window.google && window.google.accounts) init(); else client.loadScript('https://accounts.google.com/gsi/client').then(init).catch(showError);
     } else {
@@ -71,9 +71,43 @@
   }
   async function completeSignIn(token) {
     client.setToken(token);
-    try { me = await call('me'); } catch (e) { client.setToken(null); signIn(e.message); return; }
+    try { me = await call('me'); } catch (e) {
+      me = null;
+      if (e.code === 'not_allowed' || e.code === 'pending') {
+        try { accessScreen(await call('accessStatus'), token); return; }
+        catch (e2) { if (e2.code !== 'not_allowed' && e2.code !== 'unknown_action') e = e2; }
+      }
+      client.setToken(null); signIn(e.message); return;
+    }
     banners(me.bank); setWho();
     try { await home(); } catch (e) { render('error', h('h1', null, 'Something went wrong')); showError(e); }
+  }
+  /* ---------- access requests ---------- */
+  function accessScreen(st, token) {
+    const w = document.getElementById('who');
+    w.replaceChildren(h('span', { class: 'who-name' }, st.name || st.email), h('button', { type: 'button', class: 'link-btn', onclick: () => signOut() }, 'Sign out'));
+    const brand = h('h1', { class: 'lockup' }, h('img', { src: 'icons/icon.svg', alt: '', width: 48, height: 48 }), 'Maieutix');
+    if (st.status === 'pending') {
+      render('pending', brand, h('section', { class: 'card' },
+        h('h2', { role: 'status' }, 'Request sent, waiting for an administrator'),
+        h('p', { class: 'muted wrap' }, 'Signed in as ' + st.email + '.'),
+        h('p', { class: 'muted' }, 'Sign in again once an administrator has approved your request.')));
+      return;
+    }
+    const count = h('span', { class: 'muted small', 'aria-live': 'polite' }, '0/' + C.NOTE_MAX);
+    const note = h('textarea', { id: 'rnote', rows: 3, maxlength: C.NOTE_MAX, oninput: () => {
+      if (note.value.length > C.NOTE_MAX) note.value = note.value.slice(0, C.NOTE_MAX);
+      count.textContent = note.value.length + '/' + C.NOTE_MAX;
+    } });
+    const form = h('form', { class: 'card form', onsubmit: (e) => { e.preventDefault(); run(form.querySelector('[type=submit]'), async () => {
+      try { accessScreen(await call('requestAccess', { note: C.cleanNote(note.value) }), token); }
+      catch (err) { if (err.code === 'unauthenticated') { signOut('Your session ended. Please sign in again.'); return; } throw err; }
+    }); } },
+      h('h2', null, 'Request access'),
+      h('p', { class: 'muted wrap' }, st.email + ' is not on the access list yet. An administrator will review your request and assign your role.'),
+      h('label', { for: 'rnote' }, 'Note (optional) ', count), note,
+      h('button', { type: 'submit', class: 'btn primary' }, 'Request access'));
+    render('request', brand, form);
   }
   function home() { return me.user.role === 'mo' ? moHome() : dashboard('mo'); }
 
@@ -291,13 +325,14 @@
         h('ul', { class: 'list card' }, r.items.map((it) => h('li', null, h('button', { type: 'button', class: 'item-link', onclick: (e) => run(e.currentTarget, () => dashboard('items', it.id)) }, it.stem, h('span', { class: 'sub' }, it.id + ' · ' + it.topic + (it.form ? ' · ' + it.form : ''))))))];
     },
     async access(editEmail) {
-      const { users } = await call('listUsers');
+      const { users, pending = [] } = await call('listUsers');
       const { sessions } = await call('openSessions');
-      const ed = users.find((u) => u.email === editEmail) || null;
+      const req = editEmail && editEmail.grantRole ? pending.find((r) => r.email === editEmail.email) : null;
+      const ed = req ? Object.assign({}, req, { role: editEmail.grantRole }) : users.find((u) => u.email === editEmail) || null;
       const f = {
         email: h('input', { type: 'email', id: 'uem', value: ed ? ed.email : '', readonly: !!ed, required: true, autocomplete: 'off' }),
         name: h('input', { type: 'text', id: 'unm', value: ed ? ed.name : '', required: true, maxlength: 60, autocomplete: 'off' }),
-        role: h('select', { id: 'url' }, ['mo', 'supervisor', 'admin'].map((r) => h('option', { value: r, selected: (ed ? ed.role : 'mo') === r }, r))),
+        role: h('select', { id: 'url', disabled: !!(ed && ed.owner) }, ['mo', 'supervisor', 'admin'].map((r) => h('option', { value: r, selected: (ed ? ed.role : 'mo') === r }, C.roleLabel(r)))),
         start: h('input', { type: 'date', id: 'ust', value: ed && ed.posting ? ed.posting.start : '' }),
         end: h('input', { type: 'date', id: 'uen', value: ed && ed.posting ? ed.posting.end : '' }),
       };
@@ -307,17 +342,20 @@
         const email = f.email.value.trim().toLowerCase();
         const isMO = f.role.value === 'mo';
         if (isMO && (f.start.value || f.end.value)) { const err = C.checkDates(f.start.value, f.end.value); if (err) throw new Error(err); }
-        await call('upsertUser', { email, name: f.name.value.trim(), role: f.role.value });
+        if (f.role.value === 'admin' && (!ed || req || ed.role !== 'admin') && !confirm('Make ' + email + ' an Administrator? Administrators can manage access for everyone except the owner.')) return;
+        if (ed && !req && ed.role === 'admin' && f.role.value !== 'admin' && !confirm('Revoke Administrator from ' + email + '?')) return;
+        await call(req ? 'assignRequest' : 'upsertUser', { email, name: f.name.value.trim(), role: f.role.value });
         if (isMO && f.start.value) await call('setPosting', { email, start: f.start.value, end: f.end.value });
         await dashboard('access'); toast('Saved ' + email);
       }); } },
-        h('h2', null, ed ? 'Edit ' + ed.name : 'Add to access list'),
+        h('h2', null, req ? 'Approve ' + ed.name : ed ? 'Edit ' + ed.name : 'Add to access list'),
         h('label', { for: 'uem' }, 'Google account email'), f.email, h('label', { for: 'unm' }, 'Display name'), f.name, h('label', { for: 'url' }, 'Role'), f.role,
-        dates, h('button', { type: 'submit', class: 'btn primary' }, 'Save'),
+        ed && ed.owner ? h('p', { class: 'muted small' }, 'This is the owner account. It is always an Administrator and cannot be removed.') : null,
+        dates, h('button', { type: 'submit', class: 'btn primary' }, req ? 'Approve access' : 'Save'),
         ed ? btn('Cancel', () => dashboard('access'), 'ghost') : null,
-        ed && ed.email !== me.user.email ? btn('Remove access', async () => { if (!confirm('Remove ' + ed.email + ' from the access list?')) return; await call('removeUser', { email: ed.email }); await dashboard('access'); }, 'danger') : null);
+        ed && !req && !ed.owner && ed.email !== me.user.email ? btn('Remove access', async () => { if (!confirm('Remove ' + ed.email + ' from the access list?')) return; await call('removeUser', { email: ed.email }); await dashboard('access'); }, 'danger') : null);
       const list = h('section', { class: 'card' }, h('h2', null, 'Access list & postings'), h('ul', { class: 'list' }, users.map((u) => h('li', { class: 'test-row' },
-        h('div', { class: 'grow' }, h('div', { class: 't-title' }, u.name + ' ', h('span', { class: 'pill' }, u.role)), h('div', { class: 'small muted wrap' }, u.email),
+        h('div', { class: 'grow' }, h('div', { class: 't-title' }, u.name + ' ', h('span', { class: 'pill' }, u.owner ? C.roleLabel(u.role) + ' · owner' : C.roleLabel(u.role))), h('div', { class: 'small muted wrap' }, u.email),
           u.role === 'mo' ? h('div', { class: 'small' }, u.posting ? fmtY(u.posting.start) + ' – ' + fmtY(u.posting.end) : 'No posting set') : null,
           (u.dropped || []).filter((t) => t.reason.indexOf('same day') === 0).map((t) => h('div', { class: 'small flagtext' }, t.title + ' dropped (post-test day)'))),
         h('button', { type: 'button', class: 'btn small', 'aria-label': 'Edit ' + u.name, onclick: (e) => run(e.currentTarget, () => dashboard('access', u.email)) }, 'Edit')))));
@@ -328,7 +366,20 @@
             if (!confirm('Close this open session? The MO will start that test again.')) return;
             await call('closeSession', { id: x.id }); await dashboard('access'); toast('Session closed');
           }) }, 'Close')))) : h('p', { class: 'muted small' }, 'No open sessions.'));
-      return ed ? [form, list, open] : [list, form, open];
+      const when = (t) => new Date(t).toLocaleString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Kuala_Lumpur' }) + ' MYT';
+      const queue = h('section', { class: 'card' }, h('h2', null, 'Pending requests (' + pending.length + ')'),
+        pending.length ? h('ul', { class: 'list' }, pending.map((r) => h('li', { class: 'req-row' },
+          h('div', { class: 't-title' }, r.name), h('div', { class: 'small muted wrap' }, r.email),
+          h('div', { class: 'small muted' }, 'Requested ' + when(r.requested_at)),
+          r.note ? h('p', { class: 'small wrap' }, r.note) : null,
+          h('div', { class: 'req-actions' },
+            ['mo', 'supervisor', 'admin'].map((role) => h('button', { type: 'button', class: 'btn small', 'aria-label': 'Approve ' + r.name + ' as ' + C.roleLabel(role),
+              onclick: (e) => run(e.currentTarget, () => dashboard('access', { email: r.email, grantRole: role })) }, C.roleLabel(role))),
+            h('button', { type: 'button', class: 'btn small danger', 'aria-label': 'Reject ' + r.name, onclick: (e) => run(e.currentTarget, async () => {
+              if (!confirm('Reject the request from ' + r.email + '?')) return;
+              await call('rejectRequest', { email: r.email }); await dashboard('access'); toast('Request rejected');
+            }) }, 'Reject'))))) : h('p', { class: 'muted small' }, 'No pending requests.'));
+      return ed ? [form, queue, list, open] : [queue, list, form, open];
     },
   };
 
