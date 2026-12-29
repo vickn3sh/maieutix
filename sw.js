@@ -1,5 +1,5 @@
 /* App-shell cache only. Requests outside the shell are left to the network untouched. */
-const CACHE = 'maieutix-v0.1.19';
+const CACHE = 'maieutix-v0.1.20';
 const SHELL = ['./', 'index.html', 'css/app.css', 'js/config.js', 'js/client.js', 'js/app.js', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png'];
 function shellUrl(s) { return new URL(s, self.registration.scope).href; }
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL.map(shellUrl))).then(() => self.skipWaiting())); });

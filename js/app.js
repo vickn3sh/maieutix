@@ -136,29 +136,69 @@
 
   async function startTest(testId) {
     const s = await call('startTest', { testId });
-    const choices = {}; let i = 0;
+    const done = {}; let pending = null; const mine = {}; startTest.current = mine;
     const total = s.items.length;
+    s.items.forEach((it) => { if (it.feedback) done[it.id] = it.feedback; });
+    let i = s.items.findIndex((it) => !done[it.id]);
+    if (i < 0) i = total - 1;
+    function option(it, o, k) {
+      const f = done[it.id];
+      if (f) {
+        const isKey = k === f.correct_index; const isBad = !isKey && k === f.choice;
+        return h('div', { class: 'opt locked' + (isKey ? ' key' : '') + (isBad ? ' bad' : ''), 'aria-disabled': 'true' },
+          h('span', { class: 'opt-mark', 'aria-hidden': 'true' }, isKey ? '✓' : isBad ? '✗' : ''),
+          h('span', { class: 'opt-text' }, o,
+            isKey ? h('span', { class: 'rv-mark' }, f.choice === k ? 'Correct · your pick' : 'Correct') : null,
+            isBad ? h('span', { class: 'rv-mark' }, 'Your pick') : null));
+      }
+      const waiting = pending && pending.id === it.id;
+      return h('button', { type: 'button', class: 'opt' + (waiting && pending.choice === k ? ' on' : ''), disabled: !!pending, onclick: () => pick(it, k) },
+        h('span', { class: 'opt-dot', 'aria-hidden': 'true' }), h('span', { class: 'opt-text' }, o));
+    }
     function show() {
-      const it = s.items[i]; const done = Object.keys(choices).length;
+      const it = s.items[i]; const f = done[it.id];
+      const nav = (label, fn, cls) => { const b = btn(label, fn, cls); if (pending) b.disabled = true; return b; };
       render('test',
         h('div', { class: 'test-head' }, h('span', { class: 'kicker' }, s.title), h('span', { class: 'small muted' }, 'Question ' + (i + 1) + ' of ' + total)),
         h('progress', { max: total, value: i + 1, 'aria-label': 'Question position' }),
         h('fieldset', { class: 'card question' }, h('legend', null, it.stem),
-          it.options.map((o, k) => h('label', { class: 'opt' + (choices[it.id] === k ? ' on' : '') },
-            h('input', { type: 'radio', name: 'q', value: k, checked: choices[it.id] === k, onchange: (e) => {
-              choices[it.id] = k; app.querySelectorAll('.opt').forEach((l) => l.classList.toggle('on', l.contains(e.target)));
-              app.querySelector('#count').textContent = Object.keys(choices).length + ' of ' + total + ' completed';
-            } }), h('span', null, o)))),
-        h('p', { id: 'count', class: 'muted small', 'aria-live': 'polite' }, done + ' of ' + total + ' completed'),
+          it.options.map((o, k) => option(it, o, k)),
+          f ? h('div', { class: 'feedback', role: 'status' },
+            h('p', { class: 'rv-teach' }, f.teaching),
+            h('dl', { class: 'rv-cite' }, f.source.map((c) => h('div', null, h('dt', null, c.label), h('dd', null, c.value))))) : null,
+          pending && pending.failed ? h('div', { class: 'feedback' }, h('p', { class: 'small' }, 'Your pick was not confirmed.'), btn('Try again', () => pick(it, pending.choice), 'secondary')) : null),
+        h('p', { id: 'count', class: 'muted small', 'aria-live': 'polite' }, Object.keys(done).length + ' of ' + total + ' completed'),
         h('div', { class: 'nav' },
-          i > 0 ? btn('Back', () => { i--; show(); }) : h('span'),
-          i < total - 1 ? btn('Next', () => { i++; show(); }, 'primary') : btn('Submit', submit, 'primary')),
-        btn('Leave for now', moHome, 'ghost'));
+          i > 0 ? nav('Back', () => { i--; show(); }) : h('span'),
+          i < total - 1 ? nav('Next', () => { i++; show(); }, 'primary') : nav('Submit', submit, 'primary')),
+        pending && !pending.failed ? null : btn('Leave for now', () => { startTest.current = null; return moHome(); }, 'ghost'));
+    }
+    async function pick(it, k) {
+      if (done[it.id] || (pending && !pending.failed)) return;
+      pending = { id: it.id, choice: k, failed: false };
+      show();
+      try {
+        done[it.id] = await call('pickItem', { sessionId: s.sessionId, itemId: it.id, choice: k });
+        pending = null;
+        if (startTest.current === mine && app.dataset.screen === 'test') show();
+      } catch (e) {
+        if (e.code === 'unauthenticated') { showError(e); return; }
+        if (startTest.current !== mine || app.dataset.screen !== 'test') return;
+        if (e.code === 'already_picked') {
+          try {
+            const again = await call('startTest', { testId });
+            if (again.sessionId === s.sessionId) again.items.forEach((x) => { if (x.feedback) done[x.id] = x.feedback; });
+          } catch (e2) { /* the original error is shown below */ }
+          pending = done[it.id] ? null : { id: it.id, choice: k, failed: true };
+        } else pending = { id: it.id, choice: k, failed: true };
+        if (startTest.current !== mine || app.dataset.screen !== 'test') return;
+        show(); showError(e);
+      }
     }
     async function submit() {
-      const left = total - Object.keys(choices).length;
+      const left = total - Object.keys(done).length;
       if (left && !window.confirm(left + ' question(s) not completed. Submit anyway?')) return;
-      const res = await call('submitTest', { sessionId: s.sessionId, choices });
+      const res = await call('submitTest', { sessionId: s.sessionId, choices: {} });
       await review(res.attemptId, true);
     }
     show();
