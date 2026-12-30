@@ -4,6 +4,102 @@
   const app = document.getElementById('app');
   let client; let me = null;
   const cache = { study: null, selfcheck: null, cards: null };
+  let cachedHome = null;
+  let syncState = { status: 'idle', pending: 0, offline: false };
+  let flushing = null;
+
+  function updateSyncBar() {
+    const bar = document.getElementById('sync-bar');
+    if (!bar) return;
+    if (!syncState.offline && syncState.status !== 'checking' && syncState.pending === 0) {
+      bar.hidden = true;
+      bar.replaceChildren();
+      return;
+    }
+    bar.hidden = false;
+    bar.className = 'sync-bar' + (syncState.offline ? ' offline' : '');
+    const msg = syncState.offline
+      ? (syncState.pending ? 'Offline · ' + syncState.pending + ' saved item(s) waiting to sync' : 'Offline · using saved copy on this device')
+      : syncState.pending
+        ? syncState.pending + ' saved item(s) waiting to sync'
+        : 'Checking access…';
+    bar.replaceChildren(
+      h('span', null, msg),
+      syncState.pending > 0 && !syncState.offline ? btn('Sync now', () => flushQueue().then(() => { if (app.dataset.screen === 'mo-home') moHome(true); }), 'small') : null
+    );
+  }
+
+  async function persistSnapshot() {
+    if (!client || !client.offline || !client.hasSavedSession || !client.hasSavedSession() || !me || !me.user) return;
+    const tok = client.getSessionToken ? client.getSessionToken() : null;
+    if (!tok) return;
+    await client.offline.setSnapshot({
+      email: me.user.email,
+      sessionToken: tok,
+      savedAt: Date.now(),
+      me,
+      moHome: cachedHome ? cachedHome.moHome : null,
+      moHomeError: cachedHome ? cachedHome.moHomeError : null,
+      cohort: cachedHome ? cachedHome.cohort : null,
+      report: cachedHome ? cachedHome.report : null,
+    });
+  }
+
+  async function mergeOfflinePack(pack) {
+    if (!client || !client.offline || !pack || !Array.isArray(pack.tests)) return;
+    const [existing, queue] = await Promise.all([client.offline.listPacks(), client.offline.listQueue()]);
+    const byTest = new Map(existing.map((p) => [p.testId, p]));
+    const submittedSessions = new Set(queue.filter((e) => e.type === 'submit').map((e) => e.sessionId));
+    const merged = [];
+    for (const t of pack.tests) {
+      if (submittedSessions.has(t.sessionId)) continue;
+      const loc = byTest.get(t.testId);
+      if (loc && loc.sessionId === t.sessionId) {
+        const localPicks = new Map();
+        (loc.items || []).forEach((it) => { if (it.picked !== null && it.picked !== undefined) localPicks.set(it.id, it.picked); });
+        t.items.forEach((it) => {
+          if ((it.picked === null || it.picked === undefined) && localPicks.has(it.id)) it.picked = localPicks.get(it.id);
+        });
+      }
+      merged.push(t);
+    }
+    await client.offline.setPacks(merged);
+  }
+
+  async function flushQueue() {
+    if (!client || !client.offline || !me || me.user.role !== 'mo') return { synced: true, remaining: 0 };
+    if (flushing) return flushing;
+    flushing = (async () => {
+      try {
+        const rows = await client.offline.listQueue();
+        syncState.pending = rows.length;
+        if (!rows.length) { updateSyncBar(); return { synced: true, remaining: 0 }; }
+        const events = rows.map(({ seq, ...rest }) => rest);
+        const res = await call('syncOffline', { events });
+        const doneIds = [];
+        for (const r of (res.results || [])) {
+          if (r && r.eventId && ['synced', 'duplicate', 'conflict', 'rejected'].includes(r.status)) doneIds.push(r.eventId);
+        }
+        if (doneIds.length) await client.offline.removeEvents(doneIds);
+        const left = await client.offline.listQueue();
+        syncState.pending = left.length;
+        syncState.offline = false;
+        updateSyncBar();
+        return { synced: left.length === 0, remaining: left.length, results: res.results || [] };
+      } catch (e) {
+        if (e.code === 'unauthenticated' || e.code === 'not_allowed' || e.code === 'pending') {
+          await signOut('Your session ended. Please sign in again.');
+          return { synced: false, remaining: syncState.pending };
+        }
+        syncState.offline = true;
+        updateSyncBar();
+        return { synced: false, remaining: syncState.pending };
+      } finally {
+        flushing = null;
+      }
+    })();
+    return flushing;
+  }
 
   function h(tag, attrs, ...kids) {
     const el = document.createElement(tag);
@@ -89,7 +185,8 @@
     let notice = msg;
     const revoke = client.hasSavedSession && client.hasSavedSession() ? client.call('revokeSession', allDevices ? { all: true } : {}) : Promise.resolve();
     if (client.setSession) client.setSession(null);
-    client.setToken(null); me = null; setWho();
+    if (client.offline) await client.offline.clearAll();
+    client.setToken(null); me = null; cachedHome = null; syncState = { status: 'idle', pending: 0, offline: false }; setWho();
     if (window.google && window.google.accounts && window.google.accounts.id && window.google.accounts.id.disableAutoSelect) window.google.accounts.id.disableAutoSelect();
     try { await revoke; }
     catch (e) {
@@ -151,27 +248,39 @@
   }
   async function completeSignIn(token, remember) {
     if (client.setSession) client.setSession(null);
+    if (client.offline) await client.offline.clearAll();
     client.setToken(token);
-    try { me = await call('me'); } catch (e) {
-      me = null;
+    const persist = remember !== false;
+    let bootRes;
+    try {
+      bootRes = await client.call('bootstrap', { createSession: persist, includeOfflinePack: true }, { useIdToken: true });
+    } catch (e) {
+      me = null; cachedHome = null;
       if (e.code === 'not_allowed' || e.code === 'pending') {
         try { accessScreen(await call('accessStatus'), token); return; }
         catch (e2) { if (e2.code !== 'not_allowed' && e2.code !== 'unknown_action') e = e2; }
       }
       client.setToken(null); signIn(e.message); return;
     }
-    let sessionWarning = false;
-    if (remember !== false && client.setSession) {
-      try {
-        const s = await call('createSession', {});
-        client.setSession(s.sessionToken, s.expiresAt, true);
-        client.setToken(null);
-      } catch (e) { sessionWarning = true; }
+    me = bootRes.me;
+    if (persist && bootRes.session && client.setSession) {
+      client.setSession(bootRes.session.sessionToken, bootRes.session.expiresAt, true);
+      client.setToken(null);
+    }
+    cachedHome = {
+      moHome: bootRes.moHome || null,
+      moHomeError: bootRes.moHomeError || null,
+      cohort: bootRes.cohort || null,
+      report: bootRes.report || null,
+    };
+    syncState = { status: 'synced', pending: 0, offline: false };
+    if (persist) {
+      await persistSnapshot();
+      if (bootRes.offlinePack) await mergeOfflinePack(bootRes.offlinePack);
     }
     banners(me.bank); setWho();
     try {
-      await home();
-      if (sessionWarning) toast('Signed in, but this device could not save your sign-in.');
+      await home(true);
     } catch (e) { render('error', h('h1', null, 'Something went wrong')); showError(e); }
   }
   /* ---------- access requests ---------- */
@@ -201,11 +310,29 @@
       h('button', { type: 'submit', class: 'btn primary' }, 'Request access'));
     render('request', brand, form);
   }
-  function home() { return me.user.role === 'mo' ? moHome() : dashboard('mo'); }
+  function home(useCache) { return me.user.role === 'mo' ? moHome(useCache) : dashboard('mo', undefined, useCache); }
 
   /* ---------- MO ---------- */
-  async function moHome() {
-    const d = await call('moHome');
+  async function moHome(useCache) {
+    let d;
+    if (useCache && cachedHome && cachedHome.moHome) {
+      d = cachedHome.moHome;
+    } else if (useCache && cachedHome && cachedHome.moHomeError) {
+      const err = new Error(cachedHome.moHomeError.message); err.code = cachedHome.moHomeError.code;
+      throw err;
+    } else {
+      try {
+        d = await call('moHome');
+        cachedHome = Object.assign(cachedHome || {}, { moHome: d, moHomeError: null });
+        syncState.offline = false;
+        await persistSnapshot();
+      } catch (e) {
+        if (cachedHome && cachedHome.moHome && (e.code === 'network' || e.code === 'busy')) {
+          d = cachedHome.moHome;
+          syncState.offline = true;
+        } else throw e;
+      }
+    }
     const before = d.postingDay < 1; const after = d.postingDay > d.postingLength;
     const dayText = before ? 'Your posting starts ' + fmtY(d.start) : after ? 'Your posting has ended' : 'Day ' + d.postingDay + ' of ' + d.postingLength;
     const open = d.tests.filter((t) => t.unlocked); const next = d.tests.find((t) => !t.unlocked);
@@ -213,7 +340,9 @@
       h('div', null, h('div', { class: 't-title' }, t.title), h('div', { class: 'muted small' }, t.submitted ? 'Submitted' : 'Available now')),
       btn(t.submitted ? 'Retake' : 'Start', () => startTest(t.id), t.submitted ? 'small' : 'primary small'));
     const pending = open.filter((t) => !t.submitted); const done = open.filter((t) => t.submitted).reverse();
+    const syncBar = h('div', { id: 'sync-bar', class: 'sync-bar', hidden: true });
     render('mo-home',
+      syncBar,
       h('h1', null, 'Hello, ' + me.user.name),
       h('section', { class: 'card hero' }, h('p', { class: 'kicker' }, 'Posting day'), h('p', { class: 'big' }, dayText),
         h('progress', { max: d.postingLength, value: Math.max(0, Math.min(d.postingDay, d.postingLength)), 'aria-label': 'Posting progress' }),
@@ -224,13 +353,27 @@
       done.length ? h('section', { class: 'card' }, h('h2', null, 'Reviews'), h('p', { class: 'muted' }, 'Look back at the questions from tests you have submitted.'), btn('My submitted attempts', attemptList, 'secondary')) : null,
       h('section', { class: 'card' }, h('h2', null, 'Logbook'), h('p', { class: 'muted' }, 'Record each case you take part in.'),
         before ? h('p', { class: 'muted small' }, 'The logbook opens on day 1.') : btn('Log a case', () => logEntry(d), 'secondary')));
+    updateSyncBar();
   }
 
   async function startTest(testId) {
-    const s = await call('startTest', { testId });
+    let pack = client.offline ? await client.offline.getPack(testId) : null;
+    let offlineMode = !!(pack && Array.isArray(pack.items) && pack.items.length);
+    let s = offlineMode ? pack : null;
+    if (!s) {
+      s = await call('startTest', { testId });
+    }
     const done = {}; let pending = null; const mine = {}; startTest.current = mine;
     const total = s.items.length;
-    s.items.forEach((it) => { if (it.feedback) done[it.id] = it.feedback; });
+    if (offlineMode) {
+      s.items.forEach((it) => {
+        if (it.picked !== null && it.picked !== undefined) {
+          done[it.id] = { itemId: it.id, choice: it.picked, correct_index: it.key, teaching: it.teaching, source: it.source };
+        }
+      });
+    } else {
+      s.items.forEach((it) => { if (it.feedback) done[it.id] = it.feedback; });
+    }
     let i = s.items.findIndex((it) => !done[it.id]);
     if (i < 0) i = total - 1;
     function option(it, o, k) {
@@ -267,6 +410,31 @@
     }
     async function pick(it, k) {
       if (done[it.id] || (pending && !pending.failed)) return;
+      if (offlineMode) {
+        done[it.id] = { itemId: it.id, choice: k, correct_index: it.key, teaching: it.teaching, source: it.source };
+        it.picked = k;
+        show();
+        if (client.offline) {
+          await client.offline.putPack(s);
+          await client.offline.enqueue({
+            eventId: 'pick:' + s.sessionId + ':' + it.id,
+            type: 'pick',
+            sessionId: s.sessionId,
+            testId: s.testId,
+            bankVersion: s.bankVersion,
+            n: s.n,
+            fresh: s.fresh,
+            seed: s.seed,
+            itemIds: s.items.map((x) => x.id),
+            itemId: it.id,
+            choice: k,
+            at: new Date().toISOString(),
+          });
+          syncState.pending++;
+          flushQueue();
+        }
+        return;
+      }
       pending = { id: it.id, choice: k, failed: false };
       show();
       try {
@@ -290,6 +458,39 @@
     async function submit() {
       const left = total - Object.keys(done).length;
       if (left && !window.confirm(left + ' question(s) not completed. Submit anyway?')) return;
+      if (offlineMode) {
+        if (client.offline) {
+          await client.offline.enqueue({
+            eventId: 'submit:' + s.sessionId,
+            type: 'submit',
+            sessionId: s.sessionId,
+            testId: s.testId,
+            bankVersion: s.bankVersion,
+            n: s.n,
+            fresh: s.fresh,
+            seed: s.seed,
+            itemIds: s.items.map((x) => x.id),
+            at: new Date().toISOString(),
+          });
+          await client.offline.deletePack(s.testId);
+        }
+        if (cachedHome && cachedHome.moHome && Array.isArray(cachedHome.moHome.tests)) {
+          cachedHome.moHome.tests.forEach((t) => { if (t.id === s.testId) t.submitted = true; });
+          await persistSnapshot();
+        }
+        const fl = await flushQueue();
+        if (fl && fl.synced) {
+          call('offlinePack', {}).then((p) => mergeOfflinePack(p)).catch(() => {});
+          await review(s.sessionId, true);
+        } else {
+          render('submitted', h('section', { class: 'card done' },
+            h('div', { class: 'check', 'aria-hidden': 'true' }, '✓'),
+            h('h1', null, 'Saved on this device'),
+            h('p', { class: 'muted' }, 'Your completed test is queued and will sync automatically when you are back online.'),
+            btn('Back to home', () => moHome(true), 'primary')));
+        }
+        return;
+      }
       const res = await call('submitTest', { sessionId: s.sessionId, choices: {} });
       await review(res.attemptId, true);
     }
@@ -364,7 +565,11 @@
     let d = null; let postingError = null;
     if (me.user.role === 'mo') {
       try { d = await call('moHome'); }
-      catch (e) { if (e.code === 'unauthenticated' || e.code === 'not_allowed') throw e; postingError = e.message; }
+      catch (e) {
+        if (e.code === 'unauthenticated' || e.code === 'not_allowed') throw e;
+        if (cachedHome && cachedHome.moHome) d = cachedHome.moHome;
+        else postingError = e.message;
+      }
     }
     const exp = client.getSessionExpiry ? client.getSessionExpiry() : null;
     const row = (k, v) => h('div', { class: 'kv-row' }, h('dt', null, k), h('dd', null, v));
@@ -614,9 +819,9 @@
 
   /* ---------- staff ---------- */
   const TABS = [['mo', 'Per MO'], ['cohort', 'Cohort & CSV'], ['log', 'Logbook'], ['items', 'Items'], ['access', 'Access']];
-  async function dashboard(tab, arg) {
+  async function dashboard(tab, arg, useCache) {
     const tabs = TABS.filter(([id]) => id !== 'access' || me.user.role === 'admin');
-    const view = await VIEWS[tab](arg);
+    const view = await VIEWS[tab](arg, useCache);
     render('dash-' + tab, h('h1', { class: 'sr-only' }, 'Maieutix dashboard'),
       h('nav', { class: 'tabs', 'aria-label': 'Dashboard sections' }, tabs.map(([id, label]) =>
         h('button', { type: 'button', class: 'tab' + (id === tab ? ' active' : ''), 'aria-current': id === tab ? 'page' : null, onclick: (e) => run(e.currentTarget, () => dashboard(id)) }, label))),
@@ -638,11 +843,12 @@
   };
 
   const VIEWS = {
-    async mo(email) {
-      const { mos } = await call('cohort');
+    async mo(email, useCache) {
+      const c = (useCache && cachedHome && cachedHome.cohort) ? cachedHome.cohort : await call('cohort');
+      const { mos } = c;
       if (!mos.length) return h('p', { class: 'muted' }, 'No medical officers on the access list yet.');
       const pick = email || mos[0].email;
-      const r = await call('report', { email: pick });
+      const r = (useCache && cachedHome && cachedHome.report && cachedHome.report.email === pick) ? cachedHome.report : await call('report', { email: pick });
       const sel = h('select', { id: 'mo-pick', onchange: (e) => run(null, () => dashboard('mo', e.target.value)) }, mos.map((m) => h('option', { value: m.email, selected: m.email === pick }, m.name)));
       const taken = r.tests.filter((t) => t.result);
       return [
@@ -774,9 +980,58 @@
     },
   };
 
-  async function restoreSession() {
+  async function verifyInBackground() {
+    if (!client || !client.hasSavedSession || !client.hasSavedSession()) return;
+    if (me && me.user && me.user.role === 'mo') await flushQueue();
     try {
-      me = await call('me');
+      const bootRes = await call('bootstrap', { createSession: false, includeOfflinePack: true });
+      me = bootRes.me;
+      cachedHome = {
+        moHome: bootRes.moHome || null,
+        moHomeError: bootRes.moHomeError || null,
+        cohort: bootRes.cohort || null,
+        report: bootRes.report || null,
+      };
+      syncState.status = 'synced';
+      syncState.offline = false;
+      await persistSnapshot();
+      if (bootRes.offlinePack) await mergeOfflinePack(bootRes.offlinePack);
+      banners(me.bank); setWho();
+      const cur = app.dataset.screen;
+      if (cur === 'mo-home' || cur === 'dash-mo') await home(true);
+      else updateSyncBar();
+    } catch (e) {
+      if (e.code === 'unauthenticated' || e.code === 'not_allowed' || e.code === 'pending') {
+        await signOut(e.code === 'unauthenticated' ? 'Your session ended. Please sign in again.' : e.message);
+        return;
+      }
+      syncState.status = 'offline';
+      syncState.offline = true;
+      updateSyncBar();
+    }
+  }
+
+  async function restoreSession() {
+    const tok = client.getSessionToken ? client.getSessionToken() : null;
+    const snap = client.offline ? await client.offline.getSnapshot() : null;
+    if (snap && tok && snap.sessionToken === tok && snap.me && snap.me.user) {
+      me = snap.me;
+      cachedHome = {
+        moHome: snap.moHome || null,
+        moHomeError: snap.moHomeError || null,
+        cohort: snap.cohort || null,
+        report: snap.report || null,
+      };
+      const queued = client.offline ? await client.offline.listQueue() : [];
+      syncState = { status: 'checking', pending: queued.length, offline: false };
+      banners(me.bank); setWho();
+      try { await home(true); } catch (e) { render('error', h('h1', null, 'Something went wrong')); showError(e); }
+      verifyInBackground();
+      return;
+    }
+    let bootRes;
+    try {
+      bootRes = await call('bootstrap', { createSession: false, includeOfflinePack: true });
     } catch (e) {
       me = null;
       if (e.code === 'network' || e.code === 'busy' || e.code === 'internal' || e.code === 'bank_mismatch') {
@@ -790,12 +1045,74 @@
           btn('Sign out', () => signOut(), 'ghost center'));
         return;
       }
-      client.setSession(null);
+      if (client.setSession) client.setSession(null);
+      if (client.offline) await client.offline.clearAll();
       signIn(e.code === 'unauthenticated' ? 'Your session ended. Please sign in again.' : e.message);
       return;
     }
+    me = bootRes.me;
+    cachedHome = {
+      moHome: bootRes.moHome || null,
+      moHomeError: bootRes.moHomeError || null,
+      cohort: bootRes.cohort || null,
+      report: bootRes.report || null,
+    };
+    syncState = { status: 'synced', pending: 0, offline: false };
+    await persistSnapshot();
+    if (bootRes.offlinePack) await mergeOfflinePack(bootRes.offlinePack);
     banners(me.bank); setWho();
-    try { await home(); } catch (e) { render('error', h('h1', null, 'Something went wrong')); showError(e); }
+    try { await home(true); } catch (e) { render('error', h('h1', null, 'Something went wrong')); showError(e); }
+  }
+
+  function showUpdateBanner(registration) {
+    if (document.getElementById('update-banner')) return;
+    const b = h('button', {
+      id: 'update-banner',
+      class: 'update-banner',
+      type: 'button',
+      onclick: () => {
+        if (app.dataset.screen === 'test' && !window.confirm('Leave this test to reload with the latest update?')) return;
+        window.dispatchEvent(new Event('maieutix-update'));
+        if (registration.waiting) registration.waiting.postMessage('skip-waiting');
+      },
+    }, 'A new version of Maieutix is ready. Tap to update.');
+    const host = document.getElementById('banners');
+    if (host) host.append(b);
+  }
+
+  if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && typeof window !== 'undefined' && window.addEventListener) {
+    window.addEventListener('load', () => {
+      if (!cfg || cfg.mode === 'unconfigured') return;
+      navigator.serviceWorker.register('sw.js').then((reg) => {
+        if (reg.waiting && navigator.serviceWorker.controller) showUpdateBanner(reg);
+        reg.addEventListener('updatefound', () => {
+          const w = reg.installing;
+          if (!w) return;
+          w.addEventListener('statechange', () => {
+            if (w.state === 'installed' && navigator.serviceWorker.controller) showUpdateBanner(reg);
+          });
+        });
+      }).catch(() => {});
+      let reloadOnChange = false;
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (!reloadOnChange) return;
+        reloadOnChange = false;
+        window.location.reload();
+      });
+      window.addEventListener('maieutix-update', () => { reloadOnChange = true; });
+    });
+  }
+
+  if (typeof window !== 'undefined' && window.addEventListener) {
+    window.addEventListener('online', () => {
+      syncState.offline = false;
+      if (me && me.user && me.user.role === 'mo') flushQueue();
+    });
+  }
+  if (typeof document !== 'undefined' && document.addEventListener) {
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && me && me.user && me.user.role === 'mo') flushQueue();
+    });
   }
 
   (async function boot() {
@@ -805,6 +1122,5 @@
       if (!client.hasSavedSession || !client.hasSavedSession()) signIn();
       else await restoreSession();
     } catch (e) { render('error', h('h1', null, 'Could not start')); showError(e); }
-    if ('serviceWorker' in navigator && client && client.mode !== 'unconfigured') navigator.serviceWorker.register('sw.js').catch(() => {});
   })();
 })();

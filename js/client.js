@@ -55,6 +55,126 @@
   }
   const showDummyBanner = (info) => !!info && info.dummy === true;
 
+  /* ---------- IndexedDB offline cache & idempotent sync queue ---------- */
+  const IDB_NAME = 'maieutix_offline_v1';
+  const IDB_VERSION = 1;
+  function createOfflineStore(dbName) {
+    const name = dbName || IDB_NAME;
+    const hasIdb = typeof indexedDB !== 'undefined' && indexedDB && typeof indexedDB.open === 'function';
+    let mem = { snapshot: null, packs: new Map(), queue: new Map(), seq: 0 };
+    let dbPromise = null;
+    function openDb() {
+      if (!hasIdb) return Promise.resolve(null);
+      if (dbPromise) return dbPromise;
+      dbPromise = new Promise((resolve) => {
+        try {
+          const req = indexedDB.open(name, IDB_VERSION);
+          req.onupgradeneeded = () => {
+            const db = req.result;
+            if (!db.objectStoreNames.contains('state')) db.createObjectStore('state');
+            if (!db.objectStoreNames.contains('packs')) db.createObjectStore('packs', { keyPath: 'testId' });
+            if (!db.objectStoreNames.contains('queue')) db.createObjectStore('queue', { keyPath: 'eventId' });
+          };
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => resolve(null);
+        } catch (e) { resolve(null); }
+      });
+      return dbPromise;
+    }
+    function tx(storeName, mode, fn) {
+      return openDb().then((db) => {
+        if (!db) return null;
+        return new Promise((resolve, reject) => {
+          try {
+            const t = db.transaction(storeName, mode);
+            const st = t.objectStore(storeName);
+            const req = fn(st);
+            let val;
+            if (req && typeof req === 'object' && 'onsuccess' in req) req.onsuccess = () => { val = req.result; };
+            t.oncomplete = () => resolve(val);
+            t.onerror = () => reject(t.error || new Error('idb error'));
+            t.onabort = () => reject(t.error || new Error('idb abort'));
+          } catch (e) { reject(e); }
+        }).catch(() => null);
+      });
+    }
+    return {
+      async getSnapshot() {
+        if (!hasIdb) return mem.snapshot;
+        const v = await tx('state', 'readonly', (st) => st.get('snapshot'));
+        return v || mem.snapshot;
+      },
+      async setSnapshot(snap) {
+        mem.snapshot = snap || null;
+        if (!hasIdb) return;
+        await tx('state', 'readwrite', (st) => (snap ? st.put(snap, 'snapshot') : st.delete('snapshot')));
+      },
+      async getPack(testId) {
+        if (!hasIdb) return mem.packs.get(testId) || null;
+        const v = await tx('packs', 'readonly', (st) => st.get(testId));
+        return v || mem.packs.get(testId) || null;
+      },
+      async listPacks() {
+        if (!hasIdb) return Array.from(mem.packs.values());
+        const v = await tx('packs', 'readonly', (st) => st.getAll());
+        return Array.isArray(v) ? v : Array.from(mem.packs.values());
+      },
+      async putPack(pack) {
+        if (!pack || !pack.testId) return;
+        mem.packs.set(pack.testId, pack);
+        if (!hasIdb) return;
+        await tx('packs', 'readwrite', (st) => st.put(pack));
+      },
+      async setPacks(tests) {
+        const list = Array.isArray(tests) ? tests : [];
+        mem.packs.clear();
+        list.forEach((p) => { if (p && p.testId) mem.packs.set(p.testId, p); });
+        if (!hasIdb) return;
+        await tx('packs', 'readwrite', (st) => {
+          st.clear();
+          list.forEach((p) => { if (p && p.testId) st.put(p); });
+        });
+      },
+      async deletePack(testId) {
+        mem.packs.delete(testId);
+        if (!hasIdb) return;
+        await tx('packs', 'readwrite', (st) => st.delete(testId));
+      },
+      async enqueue(ev) {
+        if (!ev || !ev.eventId) return;
+        if (!mem.queue.has(ev.eventId)) {
+          const item = Object.assign({ seq: Date.now() * 1000 + (++mem.seq % 1000) }, ev);
+          mem.queue.set(ev.eventId, item);
+          if (!hasIdb) return;
+          const existing = await tx('queue', 'readonly', (st) => st.get(ev.eventId));
+          if (!existing) await tx('queue', 'readwrite', (st) => st.put(item));
+        }
+      },
+      async listQueue() {
+        let rows;
+        if (!hasIdb) rows = Array.from(mem.queue.values());
+        else {
+          const v = await tx('queue', 'readonly', (st) => st.getAll());
+          rows = Array.isArray(v) ? v : Array.from(mem.queue.values());
+        }
+        return rows.sort((a, b) => Number(a.seq || 0) - Number(b.seq || 0));
+      },
+      async removeEvents(ids) {
+        const list = Array.isArray(ids) ? ids : [];
+        list.forEach((id) => mem.queue.delete(id));
+        if (!hasIdb || !list.length) return;
+        await tx('queue', 'readwrite', (st) => { list.forEach((id) => st.delete(id)); });
+      },
+      async clearAll() {
+        mem = { snapshot: null, packs: new Map(), queue: new Map(), seq: 0 };
+        if (!hasIdb) return;
+        await tx('state', 'readwrite', (st) => st.clear());
+        await tx('packs', 'readwrite', (st) => st.clear());
+        await tx('queue', 'readwrite', (st) => st.clear());
+      },
+    };
+  }
+
   async function createClient(cfg) {
     const mode = resolveMode(cfg, location.hostname);
     let token = null;
@@ -75,7 +195,9 @@
         if (persist !== false) storageSet({ sessionToken, expiresAt: sessionExpiresAt });
       },
       hasSavedSession: () => !!sessionToken,
+      getSessionToken: () => sessionToken,
       getSessionExpiry: () => sessionExpiresAt,
+      offline: createOfflineStore(),
       loadScript,
       demoInfo: null,
     };
@@ -117,9 +239,11 @@
         const err = new Error(res.error.message); err.code = res.error.code; throw err;
       }
       /* Keep the fixed expiry issued by the server; activity must not extend it past the absolute limit. */
-      if (payload.sessionToken && payload.sessionToken === sessionToken && action === 'me' &&
-          res.data && Number.isFinite(res.data.sessionExpiresAt)) {
-        sessionExpiresAt = res.data.sessionExpiresAt;
+      const newExp = action === 'me'
+        ? (res.data && res.data.sessionExpiresAt)
+        : (action === 'bootstrap' && res.data && res.data.me ? res.data.me.sessionExpiresAt : null);
+      if (payload.sessionToken && payload.sessionToken === sessionToken && Number.isFinite(newExp)) {
+        sessionExpiresAt = newExp;
         const stored = storageGet();
         if (stored && stored.sessionToken === sessionToken) storageSet({ sessionToken, expiresAt: sessionExpiresAt });
       }
@@ -127,6 +251,6 @@
     };
     return client;
   }
-  root.CSClient = { resolveMode, isLocalHost, acceptsToken, createClient, LOG_LABELS, ROLE_LABELS, roleLabel, NOTE_MAX, cleanNote, checkDates, showDummyBanner };
+  root.CSClient = { resolveMode, isLocalHost, acceptsToken, createClient, createOfflineStore, LOG_LABELS, ROLE_LABELS, roleLabel, NOTE_MAX, cleanNote, checkDates, showDummyBanner };
   if (typeof module !== 'undefined' && module.exports) module.exports = root.CSClient;
 })(typeof globalThis !== 'undefined' ? globalThis : this);
