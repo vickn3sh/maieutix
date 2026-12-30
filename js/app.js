@@ -1076,8 +1076,15 @@
         if (registration.waiting) registration.waiting.postMessage('skip-waiting');
       },
     }, 'A new version of Maieutix is ready. Tap to update.');
-    const host = document.getElementById('banners');
-    if (host) host.append(b);
+    /* Own container: banners() clears #banners whenever bank info is refreshed. */
+    let host = document.getElementById('updates');
+    if (!host) {
+      host = h('div', { id: 'updates' });
+      const bannersEl = document.getElementById('banners');
+      if (bannersEl && bannersEl.after) bannersEl.after(host);
+      else if (document.body) document.body.prepend(host);
+    }
+    host.append(b);
   }
 
   if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && typeof window !== 'undefined' && window.addEventListener) {

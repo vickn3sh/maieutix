@@ -1,6 +1,6 @@
 /* Offline-capable app shell + CS Training Manual v1.0 & Phone OT Reference Cards cache.
    Cache-first for static shell assets (Kalyx pattern); API requests stay on the network. */
-const CACHE = 'maieutix-v1.1.0';
+const CACHE = 'maieutix-v1.1.1';
 const CACHE_PREFIX = 'maieutix-';
 const SHELL = [
   './', 'index.html', 'css/app.css', 'css/manual.css',
