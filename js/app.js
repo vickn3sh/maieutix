@@ -18,7 +18,9 @@
     }
     bar.hidden = false;
     bar.className = 'sync-bar' + (syncState.offline ? ' offline' : '');
-    const msg = syncState.offline
+    const msg = syncState.problem
+      ? 'This test could not be saved. Please contact your supervisor.'
+      : syncState.offline
       ? (syncState.pending ? 'Offline · ' + syncState.pending + ' saved item(s) waiting to sync' : 'Offline · using saved copy on this device')
       : syncState.pending
         ? syncState.pending + ' saved item(s) waiting to sync'
@@ -52,7 +54,11 @@
     const submittedSessions = new Set(queue.filter((e) => e.type === 'submit').map((e) => e.sessionId));
     const merged = [];
     for (const t of pack.tests) {
-      if (submittedSessions.has(t.sessionId)) continue;
+      if (submittedSessions.has(t.sessionId)) {
+        const kept = byTest.get(t.testId);
+        if (kept && kept.sessionId === t.sessionId) merged.push(kept);
+        continue;
+      }
       const loc = byTest.get(t.testId);
       if (loc && loc.sessionId === t.sessionId) {
         const localPicks = new Map();
@@ -62,6 +68,12 @@
         });
       }
       merged.push(t);
+    }
+    /* A completed offline test stays on the phone until the server confirms the submit. */
+    for (const loc of existing) {
+      if (submittedSessions.has(loc.sessionId) && !merged.some((m) => m.testId === loc.testId)) {
+        merged.push(loc);
+      }
     }
     await client.offline.setPacks(merged);
   }
@@ -73,14 +85,22 @@
       try {
         const rows = await client.offline.listQueue();
         syncState.pending = rows.length;
-        if (!rows.length) { updateSyncBar(); return { synced: true, remaining: 0 }; }
+        if (!rows.length) { syncState.problem = false; updateSyncBar(); return { synced: true, remaining: 0 }; }
         const events = rows.map(({ seq, ...rest }) => rest);
         const res = await call('syncOffline', { events });
         const doneIds = [];
+        let rejected = false;
         for (const r of (res.results || [])) {
-          if (r && r.eventId && ['synced', 'duplicate', 'conflict', 'rejected'].includes(r.status)) doneIds.push(r.eventId);
+          if (r && r.eventId && ['synced', 'duplicate', 'conflict'].includes(r.status)) doneIds.push(r.eventId);
+          if (r && r.status === 'rejected') rejected = true;
         }
+        syncState.problem = rejected;
         if (doneIds.length) await client.offline.removeEvents(doneIds);
+        const confirmed = new Set((res.results || []).filter((r) => r && (r.status === 'synced' || r.status === 'duplicate') && typeof r.eventId === 'string' && r.eventId.startsWith('submit:')).map((r) => r.eventId.slice('submit:'.length)));
+        if (confirmed.size) {
+          const packs = await client.offline.listPacks();
+          for (const pk of packs) if (confirmed.has(pk.sessionId)) await client.offline.deletePack(pk.testId);
+        }
         const left = await client.offline.listQueue();
         syncState.pending = left.length;
         syncState.offline = false;
@@ -426,6 +446,7 @@
             fresh: s.fresh,
             seed: s.seed,
             itemIds: s.items.map((x) => x.id),
+            packSig: s.packSig || null,
             itemId: it.id,
             choice: k,
             at: new Date().toISOString(),
@@ -470,9 +491,9 @@
             fresh: s.fresh,
             seed: s.seed,
             itemIds: s.items.map((x) => x.id),
+            packSig: s.packSig || null,
             at: new Date().toISOString(),
           });
-          await client.offline.deletePack(s.testId);
         }
         if (cachedHome && cachedHome.moHome && Array.isArray(cachedHome.moHome.tests)) {
           cachedHome.moHome.tests.forEach((t) => { if (t.id === s.testId) t.submitted = true; });
