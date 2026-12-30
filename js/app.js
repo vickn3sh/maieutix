@@ -3,6 +3,7 @@
   const C = window.CSClient; const cfg = window.CS_CONFIG;
   const app = document.getElementById('app');
   let client; let me = null;
+  const cache = { study: null, selfcheck: null, cards: null };
 
   function h(tag, attrs, ...kids) {
     const el = document.createElement(tag);
@@ -18,6 +19,26 @@
     for (const c of kids.flat(Infinity)) if (c !== null && c !== undefined && c !== false) el.append(c instanceof Node ? c : String(c));
     return el;
   }
+  function svgIcon(paths) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const s = document.createElementNS(ns, 'svg');
+    s.setAttribute('viewBox', '0 0 24 24');
+    s.setAttribute('aria-hidden', 'true');
+    for (const d of paths) {
+      const p = document.createElementNS(ns, 'path');
+      p.setAttribute('d', d);
+      s.appendChild(p);
+    }
+    return s;
+  }
+  const ICONS = {
+    study: ['M4 19.5A2.5 2.5 0 0 1 6.5 17H20', 'M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z'],
+    tests: ['M9 11l3 3L22 4', 'M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11'],
+    dash: ['M3 3h7v9H3z', 'M14 3h7v5h-7z', 'M14 12h7v9h-7z', 'M3 16h7v5H3z'],
+    cards: ['M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z', 'M8 8h8', 'M8 12h8', 'M8 16h5'],
+    me: ['M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2', 'M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z'],
+  };
+
   const btn = (label, fn, cls) => h('button', { type: 'button', class: 'btn ' + (cls || ''), onclick: (e) => run(e.currentTarget, fn) }, label);
   async function run(button, fn) {
     if (button) button.disabled = true;
@@ -30,8 +51,30 @@
     window.scrollTo(0, 0);
   }
   function toast(msg) { const t = document.getElementById('toast'); t.textContent = msg; clearTimeout(toast.t); toast.t = setTimeout(() => { t.textContent = ''; }, 3000); }
+  function updateTabbar(screen) {
+    const tb = document.getElementById('tabbar');
+    if (!tb) return;
+    const hide = !me || ['test', 'signin', 'request', 'pending'].includes(screen);
+    tb.hidden = hide;
+    if (document.body && document.body.classList) document.body.classList.toggle('has-tabs', !hide);
+    if (hide) { tb.replaceChildren(); return; }
+    const isMo = me.user.role === 'mo';
+    const items = [['study', 'Study', studyHome],
+      isMo ? ['tests', 'Tests', me.offline ? restoreSession : moHome] : ['dash', 'Dashboard', () => dashboard('mo')],
+      ['cards', 'Cards', cardsHome], ['me', 'Me', mePage]];
+    let active = isMo ? 'tests' : 'dash';
+    if (screen.startsWith('study')) active = 'study';
+    else if (screen.startsWith('card')) active = 'cards';
+    else if (screen === 'me') active = 'me';
+    tb.replaceChildren(...items.map(([id, label, fn]) => h('button', {
+      type: 'button', class: 'tabbar-btn', 'aria-current': active === id ? 'page' : null,
+      onclick: (e) => run(e.currentTarget, () => me && me.offline && id !== 'study' && id !== 'cards' ? restoreSession() : fn()),
+    }, svgIcon(ICONS[id]), h('span', null, label))));
+  }
+
   function render(screen, ...kids) {
-    toast(''); clearTimeout(toast.t); app.dataset.screen = screen; app.replaceChildren(...kids.flat(Infinity).filter(Boolean)); window.scrollTo(0, 0); app.focus({ preventScroll: true });
+    toast(''); clearTimeout(toast.t); app.dataset.screen = screen; app.replaceChildren(...kids.flat(Infinity).filter(Boolean)); window.scrollTo(0, 0); updateTabbar(screen);
+    app.focus({ preventScroll: true });
   }
   function banners(bankInfo) {
     const b = document.getElementById('banners'); b.replaceChildren();
@@ -42,15 +85,52 @@
     const w = document.getElementById('who'); w.replaceChildren();
     if (me) w.append(h('span', { class: 'who-name' }, me.user.name), h('button', { type: 'button', class: 'link-btn', onclick: () => signOut() }, 'Sign out'));
   }
-  async function signOut(msg) { client.setToken(null); me = null; setWho(); if (client.refresh) { try { await client.refresh(); } catch (e) { /* keep */ } } signIn(msg); }
+  async function signOut(msg, allDevices) {
+    let notice = msg;
+    const revoke = client.hasSavedSession && client.hasSavedSession() ? client.call('revokeSession', allDevices ? { all: true } : {}) : Promise.resolve();
+    if (client.setSession) client.setSession(null);
+    client.setToken(null); me = null; setWho();
+    if (window.google && window.google.accounts && window.google.accounts.id && window.google.accounts.id.disableAutoSelect) window.google.accounts.id.disableAutoSelect();
+    try { await revoke; }
+    catch (e) {
+      if (e.code !== 'unauthenticated') notice = 'You are signed out on this device, but the server could not confirm it. Connect and sign in to sign out on all devices.';
+    }
+    if (client.refresh) { try { await client.refresh(); } catch (e) { /* keep */ } }
+    signIn(notice);
+  }
   const fmt = (d) => new Date(d + 'T00:00:00Z').toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' });
   const fmtY = (d) => new Date(d + 'T00:00:00Z').toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
   async function call(action, params) { return client.call(action, params); }
 
+  const fmtMyt = (ms) => new Date(ms).toLocaleString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Kuala_Lumpur' }) + ' MYT';
+  /* ---------- bundled static content loaders (offline via SW) ---------- */
+  async function loadJson(key, path) {
+    if (cache[key]) return cache[key];
+    const r = await fetch(path);
+    if (!r.ok) throw new Error('Could not load ' + path);
+    cache[key] = await r.json();
+    return cache[key];
+  }
+  const loadStudy = () => loadJson('study', 'content/study.json');
+  const loadSelfCheck = () => loadJson('selfcheck', 'content/selfcheck.json');
+  const loadCards = () => loadJson('cards', 'content/cards.json');
+
+  function modColor(id) {
+    const n = /^M(\d+)$/.exec(id) ? Number(id.slice(1)) : Number(id);
+    if (n >= 1 && n <= 3) return 'navy';
+    if (n >= 4 && n <= 6) return 'teal';
+    if (n >= 7 && n <= 9) return 'amber';
+    if (n >= 10 && n <= 12) return 'green';
+    return 'slate';
+  }
+
   /* ---------- sign in ---------- */
   function signIn(msg) {
-    const intro = [h('h1', { class: 'lockup' }, h('img', { src: 'icons/icon.svg', alt: '', width: 48, height: 48 }), 'Maieutix'), h('p', { class: 'lede' }, 'Knowledge checks and case logbook for medical officers on the caesarean section OT posting.')];
+    const intro = [h('h1', { class: 'lockup' }, h('img', { src: 'icons/icon.svg', alt: '', width: 48, height: 48 }), 'Maieutix'), h('p', { class: 'lede' }, 'The manual, tests, theatre reference cards and case logbook for the caesarean section OT posting.')];
     const err = msg ? h('div', { class: 'error', role: 'alert' }, msg) : null;
+    const remember = h('input', { id: 'stay-signed-in', type: 'checkbox', checked: true });
+    const stay = [h('label', { class: 'check-row', for: 'stay-signed-in' }, remember, h('span', null, 'Stay signed in on this device')),
+      h('p', { class: 'signin-hint' }, 'You’ll stay signed in for 30 days (7 days for administrators). Clear this box on a shared device.')];
     if (client.mode === 'mock' && C.isLocalHost(location.hostname)) {
       const users = client.demoInfo.users;
       const sel = h('select', { id: 'mock-user' }, users.map((u) => h('option', { value: u.email }, u.name + ' (' + C.roleLabel(u.role) + ')')), (client.demoInfo.outsider ? h('option', { value: client.demoInfo.outsider }, 'Someone not on the list') : null));
@@ -58,18 +138,19 @@
         h('p', { class: 'tag' }, 'LOCAL MOCK sign-in'),
         h('p', { class: 'muted' }, 'The deployed app uses Google sign-in. This picker only exists on the local demo.'),
         h('label', { for: 'mock-user' }, 'Demo account'), sel,
-        btn('Sign in (LOCAL MOCK)', () => completeSignIn('mock:' + sel.value), 'primary'),
-        btn('Reset demo data', async () => { client.reset(); location.reload(); }, 'ghost')));
+        ...stay, btn('Sign in (LOCAL MOCK)', () => completeSignIn('mock:' + sel.value, remember.checked), 'primary'),
+        btn('Reset demo data', async () => { await client.reset(); location.reload(); }, 'ghost')));
     } else if (client.mode === 'live') {
       const slot = h('div', { class: 'gsi' });
-      render('signin', intro, err, h('section', { class: 'card' }, h('h2', null, 'Sign in'), h('p', { class: 'muted' }, 'Use the Google account your supervisor added to the access list, or sign in to request access.'), slot));
-      const init = () => { window.google.accounts.id.initialize({ client_id: cfg.googleClientId, callback: (r) => completeSignIn(r.credential), auto_select: false }); window.google.accounts.id.renderButton(slot, { theme: 'outline', size: 'large', text: 'signin_with', width: 280 }); };
+      render('signin', intro, err, h('section', { class: 'card' }, h('h2', null, 'Sign in'), h('p', { class: 'muted' }, 'Use the Google account your supervisor added to the access list, or sign in to request access.'), slot, ...stay));
+      const init = () => { window.google.accounts.id.initialize({ client_id: cfg.googleClientId, callback: (r) => completeSignIn(r.credential, remember.checked), auto_select: false }); window.google.accounts.id.renderButton(slot, { theme: 'outline', size: 'large', text: 'signin_with', width: 280 }); };
       if (window.google && window.google.accounts) init(); else client.loadScript('https://accounts.google.com/gsi/client').then(init).catch(showError);
     } else {
       render('signin', intro, h('div', { class: 'error', role: 'alert' }, 'This app is not configured yet. Set the Google client ID and API URL in js/config.js.'));
     }
   }
-  async function completeSignIn(token) {
+  async function completeSignIn(token, remember) {
+    if (client.setSession) client.setSession(null);
     client.setToken(token);
     try { me = await call('me'); } catch (e) {
       me = null;
@@ -79,8 +160,19 @@
       }
       client.setToken(null); signIn(e.message); return;
     }
+    let sessionWarning = false;
+    if (remember !== false && client.setSession) {
+      try {
+        const s = await call('createSession', {});
+        client.setSession(s.sessionToken, s.expiresAt, true);
+        client.setToken(null);
+      } catch (e) { sessionWarning = true; }
+    }
     banners(me.bank); setWho();
-    try { await home(); } catch (e) { render('error', h('h1', null, 'Something went wrong')); showError(e); }
+    try {
+      await home();
+      if (sessionWarning) toast('Signed in, but this device could not save your sign-in.');
+    } catch (e) { render('error', h('h1', null, 'Something went wrong')); showError(e); }
   }
   /* ---------- access requests ---------- */
   function accessScreen(st, token) {
@@ -262,6 +354,264 @@
       form, btn('Cancel', moHome, 'ghost'));
   }
 
+  function groupCode(id) {
+    const labels = { COVER: 'Cover', TOC: 'Contents', 'FM-HOW': 'Guide', 'FM-OVR': 'Overview', P3: 'Part 3', P4: 'Part 4', P5: 'Part 5' };
+    return h('span', { class: 'mod-code c-' + modColor(id) + (labels[id] ? ' other' : '') }, labels[id] || id.replace('M', ''));
+  }
+
+  /* ---------- ME TAB ---------- */
+  async function mePage() {
+    let d = null; let postingError = null;
+    if (me.user.role === 'mo') {
+      try { d = await call('moHome'); }
+      catch (e) { if (e.code === 'unauthenticated' || e.code === 'not_allowed') throw e; postingError = e.message; }
+    }
+    const exp = client.getSessionExpiry ? client.getSessionExpiry() : null;
+    const row = (k, v) => h('div', { class: 'kv-row' }, h('dt', null, k), h('dd', null, v));
+    const role = me.user.role;
+    render('me', h('h1', null, 'Me'),
+      h('section', { class: 'profile' },
+        h('h2', null, me.user.name),
+        h('p', { class: 'muted wrap' }, C.roleLabel(role) + ' · Hospital Pulau Pinang O&G'),
+        h('p', { class: 'small muted wrap' }, me.user.email)),
+      role === 'admin' ? h('div', { class: 'me-actions' }, btn('Manage access', () => dashboard('access'), 'secondary')) : null,
+      role === 'mo' ? h('section', { class: 'card' }, h('h2', null, 'My posting'),
+        d ? [h('dl', { class: 'kv' },
+            row('Dates', fmtY(d.start) + ' – ' + fmtY(d.end)),
+            row('Tests', d.tests.filter((t) => t.submitted).length + ' of ' + d.tests.length + ' submitted')),
+          d.postingDay < 1 ? h('p', { class: 'muted small' }, 'The logbook opens on day 1.') : btn('Log a case', () => { logEntry(d); updateTabbar('me'); }, 'secondary'),
+          btn('My submitted attempts', async () => { await attemptList(); updateTabbar('me'); })]
+          : h('p', { class: 'muted' }, postingError)) : null,
+      h('section', { class: 'card' }, h('h2', null, 'Sign-in'),
+        h('p', { class: 'muted' }, exp
+          ? 'This device stays signed in until the expiry below. You will then need to sign in with Google again.'
+          : 'This device will ask you to sign in again when you close or reload the app.'),
+        exp ? h('p', { class: 'small muted' }, 'Current expiry: ' + fmtMyt(exp)) : null,
+        btn('Sign out', () => signOut(), 'secondary'),
+        btn('Sign out on all devices', async () => {
+          if (!window.confirm('Sign out of Maieutix on all devices?')) return;
+          if (client.hasSavedSession && client.hasSavedSession()) { await signOut('Signed out on all devices.', true); return; }
+          await call('revokeSession', { all: true });
+          await signOut('Signed out on all devices.');
+        }, 'ghost center')),
+      h('section', { class: 'card' }, h('h2', null, 'About this app'),
+        h('dl', { class: 'kv' },
+          row('App version', 'v' + (cfg.version || '1.0')),
+          me.bank && me.bank.version ? row('Question bank', me.bank.version) : null,
+          row('Manual', 'Version 1.0')),
+        h('p', { class: 'small muted offline-status' }, await offlineStatus())));
+  }
+  async function offlineStatus() {
+    try {
+      if (!('caches' in window) || !('serviceWorker' in navigator)) return 'Offline storage is not available in this browser.';
+      const saved = await Promise.all(['content/cards.json', 'content/study.json', 'css/manual.css'].map((f) => caches.match(new URL(f, location.href).href)));
+      return saved.every(Boolean) ? 'The manual and reference cards are saved for offline use.' : 'Offline content is still being saved. Stay connected for a moment.';
+    } catch (e) { return 'Offline storage is not available in this browser.'; }
+  }
+
+  /* ---------- STUDY (Manual v1.0 + Self-check) ---------- */
+  async function studyHome() {
+    const [study, sc] = await Promise.all([loadStudy(), loadSelfCheck()]);
+    const scByMod = new Map();
+    for (const it of sc.items) scByMod.set(it.module, (scByMod.get(it.module) || 0) + 1);
+    const modOrder = [];
+    const mods = new Map();
+    for (const sec of study.sections) {
+      if (!mods.has(sec.module.id)) {
+        const entry = { id: sec.module.id, title: sec.module.title, sections: [], scCount: scByMod.get(sec.module.id) || 0 };
+        mods.set(sec.module.id, entry);
+        modOrder.push(entry);
+      }
+      mods.get(sec.module.id).sections.push(sec);
+    }
+
+    const search = h('input', { type: 'search', id: 'study-search', placeholder: 'Search modules or topics…', 'aria-label': 'Search manual' });
+    const listWrap = h('div');
+
+    function drawList(q) {
+      const term = (q || '').trim().toLowerCase();
+      listWrap.replaceChildren();
+      const groups = [
+        ['Core Modules (01–12)', modOrder.filter((m) => /^M[0-9]+$/.test(m.id))],
+        ['Getting Started', modOrder.filter((m) => ['COVER', 'TOC', 'FM-HOW', 'FM-OVR'].includes(m.id))],
+        ['Reference & Review', modOrder.filter((m) => ['P3', 'P4', 'P5'].includes(m.id))],
+      ];
+      let any = false;
+      for (const [label, items] of groups) {
+        const matched = term
+          ? items.filter((m) => m.title.toLowerCase().includes(term) || m.id.toLowerCase().includes(term) || m.sections.some((s) => s.title.toLowerCase().includes(term)))
+          : items;
+        if (!matched.length) continue;
+        any = true;
+        listWrap.append(h('h2', { class: 'group-label' }, label),
+          h('ul', { class: 'mod-list' }, matched.map((m) => h('li', null,
+            h('button', { type: 'button', class: 'mod-btn', onclick: (e) => run(e.currentTarget, () => studyModule(m.id, 'read')) },
+              groupCode(m.id),
+              h('span', { class: 'grow' },
+                h('span', { class: 't-title' }, m.title),
+                h('span', { class: 'mod-meta' }, m.sections.length + ' section' + (m.sections.length === 1 ? '' : 's') + (m.scCount ? ' · ' + m.scCount + ' self-check' : ''))))))));
+      }
+      if (!any) listWrap.append(h('p', { class: 'muted' }, 'No manual sections match "' + q + '".'));
+    }
+    search.addEventListener('input', () => drawList(search.value));
+    drawList('');
+
+    render('study-home',
+      h('h1', null, 'Study'),
+      h('p', { class: 'muted small' }, 'Caesarean Section Training Manual, version 1.0.'),
+      h('div', { class: 'search-bar' }, search),
+      listWrap);
+  }
+
+  async function studyModule(modId, viewMode) {
+    const [study, sc] = await Promise.all([loadStudy(), loadSelfCheck()]);
+    const allModIds = [...new Set(study.sections.map((s) => s.module.id))];
+    const idx = allModIds.indexOf(modId);
+    const sections = study.sections.filter((s) => s.module.id === modId);
+    if (!sections.length) { await studyHome(); return; }
+    const modTitle = sections[0].module.title;
+    const scItems = sc.items.filter((it) => it.module === modId);
+    const mode = (viewMode === 'selfcheck' && scItems.length) ? 'selfcheck' : 'read';
+
+    const seg = scItems.length ? h('div', { class: 'seg', role: 'tablist', 'aria-label': 'Module view' },
+      h('button', { type: 'button', role: 'tab', 'aria-selected': mode === 'read' ? 'true' : 'false', class: mode === 'read' ? 'active' : '', onclick: (e) => run(e.currentTarget, () => studyModule(modId, 'read')) }, 'Read manual'),
+      h('button', { type: 'button', role: 'tab', 'aria-selected': mode === 'selfcheck' ? 'true' : 'false', class: mode === 'selfcheck' ? 'active' : '', onclick: (e) => run(e.currentTarget, () => studyModule(modId, 'selfcheck')) }, 'Self-check (' + scItems.length + ')')) : null;
+
+    const bodyNodes = [];
+    if (mode === 'read') {
+      if (sections.length > 1) {
+        const jump = h('select', { class: 'sec-jump', 'aria-label': 'Jump to section', onchange: (e) => {
+          const target = document.getElementById('sec-' + e.target.value);
+          if (target) target.scrollIntoView({ block: 'start' });
+        } }, sections.map((s, i) => h('option', { value: s.section_id }, (i + 1) + '. ' + s.title)));
+        bodyNodes.push(jump);
+      }
+      const prose = h('div', { class: 'study-prose' });
+      // Parse the module together because manual sections can split wrapper elements.
+      prose.innerHTML = sections.map((s) => '<span class="sec-anchor" id="sec-' + s.section_id + '"></span>' + s.body_html).join('');
+      {
+        const secEl = prose;
+        // The page heading already names the module.
+        const firstHeader = secEl.querySelector('.module-header');
+        if (firstHeader && firstHeader.querySelector('h1') && firstHeader.querySelector('h1').textContent.trim() === modTitle.trim()) firstHeader.classList.add('duplicate-heading');
+        secEl.querySelectorAll('.svg-wrap').forEach((w) => {
+          w.setAttribute('tabindex', '0'); w.setAttribute('role', 'region'); w.setAttribute('aria-label', 'Diagram; scroll sideways to see all of it');
+          w.after(h('p', { class: 'diagram-hint' }, 'Scroll the diagram sideways to see all of it.'));
+        });
+        // Wrap tables for safe horizontal scroll on 390px phone screens
+        secEl.querySelectorAll('table').forEach((tbl) => {
+          if (tbl.classList.contains('cover-meta-table')) return;
+          const wrap = document.createElement('div');
+          wrap.className = 'table-scroll';
+          tbl.parentNode.insertBefore(wrap, tbl);
+          wrap.appendChild(tbl);
+          const cols = tbl.querySelector('tr') ? tbl.querySelector('tr').children.length : 0;
+          if (cols >= 3) {
+            wrap.classList.add('wide');
+            wrap.setAttribute('tabindex', '0'); wrap.setAttribute('role', 'region'); wrap.setAttribute('aria-label', 'Table; scroll sideways for more columns');
+            wrap.after(h('p', { class: 'scroll-hint' }, 'Scroll sideways for more columns.'));
+          }
+        });
+        // External video links open safely in a new tab
+        secEl.querySelectorAll('a[href^="http"]').forEach((a) => {
+          a.setAttribute('target', '_blank');
+          a.setAttribute('rel', 'noopener noreferrer');
+        });
+        secEl.querySelectorAll('a[href^="#"]').forEach((a) => {
+          a.addEventListener('click', (e) => {
+            e.preventDefault();
+            const id = decodeURIComponent(a.getAttribute('href').slice(1));
+            const marker = 'id="' + id + '"';
+            const dest = study.sections.find((x) => x.body_html.includes(marker));
+            if (!dest) return;
+            run(null, async () => {
+              if (!document.getElementById(id)) await studyModule(dest.module.id, 'read');
+              const target = document.getElementById(id);
+              if (target) target.scrollIntoView({ block: 'start' });
+            });
+          });
+        });
+      }
+      bodyNodes.push(prose);
+    } else {
+      const cardsWrap = h('div');
+      const controls = scItems.map((it) => {
+        const id = 'reveal-' + it.id;
+        const reveal = h('div', { class: 'sc-reveal', id, hidden: true },
+          h('div', { class: 'sc-reveal-label' }, 'Model response'),
+          h('p', { class: 'sc-reveal-text' }, it.model_response),
+          h('p', { class: 'sc-source' }, 'Source: ' + it.source));
+        const b = h('button', { type: 'button', class: 'btn secondary small', 'aria-expanded': 'false', 'aria-controls': id }, 'Show model response');
+        const set = (open) => { reveal.hidden = !open; b.setAttribute('aria-expanded', open ? 'true' : 'false'); b.textContent = open ? 'Hide model response' : 'Show model response'; };
+        b.addEventListener('click', () => set(reveal.hidden));
+        cardsWrap.append(h('article', { class: 'sc-card', 'data-sc-id': it.id },
+          h('p', { class: 'kicker' }, 'Question ' + it.manual_number),
+          h('p', { class: 'sc-stem' }, it.stem), b, reveal));
+        return set;
+      });
+      bodyNodes.push(
+        h('p', { class: 'note' }, 'Short-recall practice from Manual v1.0. Unscored and kept on this device only.'),
+        h('div', { class: 'grid2', style: 'margin-bottom:12px' },
+          h('button', { type: 'button', class: 'btn secondary', onclick: () => { controls.forEach((set) => set(true)); } }, 'Show all'),
+          h('button', { type: 'button', class: 'btn', onclick: () => { controls.forEach((set) => set(false)); } }, 'Hide all')),
+        cardsWrap);
+    }
+
+    const nav = h('div', { class: 'nav' },
+      idx > 0 ? btn('Previous module', () => studyModule(allModIds[idx - 1], 'read')) : h('span'),
+      idx < allModIds.length - 1 ? btn('Next module', () => studyModule(allModIds[idx + 1], 'read'), 'primary') : h('span'));
+
+    if (mode === 'read' && scItems.length) bodyNodes.push(btn('Practise this module', () => studyModule(modId, 'selfcheck'), 'secondary'));
+    render(mode === 'selfcheck' ? 'study-selfcheck' : 'study-module',
+      btn('All modules', studyHome, 'ghost back'),
+            h('h1', null, modTitle),
+      seg,
+      ...bodyNodes,
+      nav);
+  }
+
+  /* ---------- PHONE OT REFERENCE CARDS ---------- */
+  function parseCardTitle(html, key) {
+    const t = document.createElement('template'); t.innerHTML = html;
+    const title = t.content.querySelector('.qc-title');
+    return title ? title.textContent.trim() : 'Module ' + String(key).padStart(2, '0');
+  }
+
+  async function cardsHome() {
+    const cards = await loadCards();
+    const keys = Object.keys(cards).sort((a, b) => Number(a) - Number(b));
+    render('cards-home',
+      h('h1', null, 'Reference cards'),
+      h('p', { class: 'muted small' }, '12 theatre reference cards, saved for offline use.'),
+      h('ul', { class: 'mod-list' }, keys.map((k) => {
+        const num = String(k).padStart(2, '0');
+        return h('li', null, h('button', { type: 'button', class: 'card-index-btn', onclick: (e) => run(e.currentTarget, () => cardView(k)) },
+          h('span', { class: 'mod-code c-' + modColor(k) }, num),
+          h('span', { class: 'grow' },
+            h('span', { class: 't-title' }, parseCardTitle(cards[k], k)),
+            null)));
+      })));
+  }
+
+  async function cardView(key) {
+    const cards = await loadCards();
+    const keys = Object.keys(cards).sort((a, b) => Number(a) - Number(b));
+    const idx = keys.indexOf(String(key));
+    if (idx < 0) { await cardsHome(); return; }
+    const frame = h('div', { class: 'ot-card-frame mod-' + modColor(key) });
+    // Static bundled HTML from approved cards.json (never user input)
+    frame.innerHTML = cards[String(key)];
+    const nav = h('div', { class: 'nav' },
+      idx > 0 ? btn('Previous card', () => cardView(keys[idx - 1])) : h('span'),
+      idx < keys.length - 1 ? btn('Next card', () => cardView(keys[idx + 1]), 'primary') : h('span'));
+
+    render('card-view',
+      btn('All cards', cardsHome, 'ghost back'),
+      h('span', { class: 'sr-only' }, 'Card ' + (idx + 1) + ' of ' + keys.length),
+      frame,
+      nav);
+  }
+
   /* ---------- staff ---------- */
   const TABS = [['mo', 'Per MO'], ['cohort', 'Cohort & CSV'], ['log', 'Logbook'], ['items', 'Items'], ['access', 'Access']];
   async function dashboard(tab, arg) {
@@ -424,11 +774,36 @@
     },
   };
 
+  async function restoreSession() {
+    try {
+      me = await call('me');
+    } catch (e) {
+      me = null;
+      if (e.code === 'network' || e.code === 'busy' || e.code === 'internal' || e.code === 'bank_mismatch') {
+        render('error', h('h1', null, 'Could not connect'),
+          h('p', { class: 'lede' }, e.message),
+          btn('Try again', restoreSession, 'primary'),
+          h('section', { class: 'card offline-card' }, h('h2', null, 'Use offline content'),
+            h('p', { class: 'muted' }, 'Read the manual and reference cards saved on this device.'),
+            btn('Open reference cards', async () => { me = { user: { name: 'Offline', role: 'mo' }, offline: true }; await cardsHome(); }, 'secondary'),
+            btn('Open manual', async () => { me = { user: { name: 'Offline', role: 'mo' }, offline: true }; await studyHome(); })),
+          btn('Sign out', () => signOut(), 'ghost center'));
+        return;
+      }
+      client.setSession(null);
+      signIn(e.code === 'unauthenticated' ? 'Your session ended. Please sign in again.' : e.message);
+      return;
+    }
+    banners(me.bank); setWho();
+    try { await home(); } catch (e) { render('error', h('h1', null, 'Something went wrong')); showError(e); }
+  }
+
   (async function boot() {
     try {
       client = await window.CSClient.createClient(cfg);
       banners(client.demoInfo);
-      signIn();
+      if (!client.hasSavedSession || !client.hasSavedSession()) signIn();
+      else await restoreSession();
     } catch (e) { render('error', h('h1', null, 'Could not start')); showError(e); }
     if ('serviceWorker' in navigator && client && client.mode !== 'unconfigured') navigator.serviceWorker.register('sw.js').catch(() => {});
   })();

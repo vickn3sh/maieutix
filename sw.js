@@ -1,6 +1,18 @@
-/* App-shell cache only. Requests outside the shell are left to the network untouched. */
-const CACHE = 'maieutix-v0.1.20';
-const SHELL = ['./', 'index.html', 'css/app.css', 'js/config.js', 'js/client.js', 'js/app.js', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png'];
+/* Offline-capable app shell + CS Training Manual v1.0 & Phone OT Reference Cards cache.
+   API requests outside the static shell/content are left to the network untouched. */
+const CACHE = 'maieutix-v1.0.2';
+const SHELL = [
+  './', 'index.html', 'css/app.css', 'css/manual.css',
+  'js/config.js', 'js/client.js', 'js/app.js',
+  'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png',
+  'content/cards.json', 'content/selfcheck.json', 'content/study.json',
+  'assets/bonney/fig_15_1.png', 'assets/bonney/fig_15_3.png', 'assets/bonney/fig_15_4.png',
+  'assets/bonney/fig_15_5.png', 'assets/bonney/fig_15_6.png', 'assets/bonney/fig_3_14.png',
+  'assets/bonney/fig_3_15.png', 'assets/bonney/fig_3_7.png', 'assets/bonney/fig_3_8.png',
+  'assets/bonney/fig_3_9.png', 'assets/bonney/fig_4_10.png', 'assets/bonney/fig_4_8.png',
+  'assets/qr/bl.png', 'assets/qr/s2.png', 'assets/qr/v1.png', 'assets/qr/v2.png',
+  'assets/qr/v3.png', 'assets/qr/v4.png', 'assets/qr/v5.png', 'assets/qr/v6.png',
+];
 function shellUrl(s) { return new URL(s, self.registration.scope).href; }
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL.map(shellUrl))).then(() => self.skipWaiting())); });
 self.addEventListener('activate', (e) => { e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== CACHE).map((k) => caches.delete(k)))).then(() => self.clients.claim())); });

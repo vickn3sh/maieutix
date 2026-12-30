@@ -2,7 +2,8 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://accounts.google.com/gsi/client; script-src-attr 'none'; style-src 'self' https://accounts.google.com/gsi/style; style-src-attr 'unsafe-inline'; connect-src 'self' https://script.google.com/macros/s/AKfycbyZq3SCcbD0m_az-cUgPXJ1rBta8SWc2l4oV-B2FA1NKwKn7oBoiurNZCtpf2lXc4fVSg/exec https://script.googleusercontent.com/macros/echo https://accounts.google.com/gsi/; frame-src https://accounts.google.com/gsi/; img-src 'self'; font-src 'self'; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0f766e">
 <title>Maieutix</title>
 <meta name="application-name" content="Maieutix">
@@ -11,8 +12,10 @@
 <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icons/icon-192.png">
 <link rel="stylesheet" href="css/app.css">
+<link rel="stylesheet" href="css/manual.css">
 </head>
 <body>
+<a class="skip-link" href="#app">Skip to main content</a>
 <div id="banners"></div>
 <header class="top">
   <div class="top-inner">
@@ -21,7 +24,8 @@
   </div>
 </header>
 <main id="app" tabindex="-1"><p class="muted">Loading…</p></main>
-<footer class="foot">v0.1</footer>
+<footer class="foot">Maieutix v1.0 · Hospital Pulau Pinang O&amp;G</footer>
+<nav id="tabbar" class="tabbar" aria-label="Main navigation" hidden></nav>
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 <script src="js/config.js"></script>
 <script src="js/client.js"></script>

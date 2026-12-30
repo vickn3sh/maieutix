@@ -1,7 +1,7 @@
 /* Production client configuration for Maieutix.
    Site: https://vickn3sh.github.io/maieutix/ (OAuth JavaScript origin: https://vickn3sh.github.io). */
 window.CS_CONFIG = {
-  version: '0.1',
+  version: '1.0',
   mode: 'live',
   // Stays false here. Only the local tools/serve.js (MOCK=1, localhost) turns it on, in the served copy.
   mock: false,

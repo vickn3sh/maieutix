@@ -1,5 +1,8 @@
 (function (root) {
   'use strict';
+  const SESSION_KEY = 'maieutix.session.v1';
+  const SESSION_RE = /^mt1_[A-Za-z0-9_-]{32,128}$/;
+
   function loadScript(src) { return new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = () => rej(new Error('could not load ' + src)); document.head.appendChild(s); }); }
 
   function isLocalHost(hostname) { return ['localhost', '127.0.0.1', '[::1]'].includes(hostname); }
@@ -13,6 +16,25 @@
   function acceptsToken(mode, t) {
     if (mode === 'unconfigured') return false;
     return mode === 'mock' || !String(t).startsWith('mock:');
+  }
+
+  function storageGet() {
+    try {
+      if (typeof localStorage === 'undefined') return null;
+      const raw = localStorage.getItem(SESSION_KEY);
+      if (!raw) return null;
+      const o = JSON.parse(raw);
+      if (!o || typeof o.sessionToken !== 'string' || !SESSION_RE.test(o.sessionToken)) return null;
+      if (!(Number(o.expiresAt) > Date.now())) { localStorage.removeItem(SESSION_KEY); return null; }
+      return { sessionToken: o.sessionToken, expiresAt: Number(o.expiresAt) };
+    } catch (e) { return null; }
+  }
+  function storageSet(val) {
+    try {
+      if (typeof localStorage === 'undefined') return;
+      if (!val) localStorage.removeItem(SESSION_KEY);
+      else localStorage.setItem(SESSION_KEY, JSON.stringify(val));
+    } catch (e) { /* storage unavailable in private mode */ }
   }
 
   /* Small display helpers. The server remains the authority for every rule. */
@@ -36,7 +58,27 @@
   async function createClient(cfg) {
     const mode = resolveMode(cfg, location.hostname);
     let token = null;
-    const client = { mode, setToken: (t) => { token = acceptsToken(mode, t) ? t : null; }, loadScript, demoInfo: null };
+    const saved = mode === 'unconfigured' ? null : storageGet();
+    let sessionToken = saved ? saved.sessionToken : null;
+    let sessionExpiresAt = saved ? saved.expiresAt : null;
+
+    const client = {
+      mode,
+      setToken: (t) => { token = acceptsToken(mode, t) ? t : null; },
+      setSession: (tok, expiresAt, persist) => {
+        if (!tok || !SESSION_RE.test(String(tok))) {
+          sessionToken = null; sessionExpiresAt = null; storageSet(null);
+          return;
+        }
+        sessionToken = String(tok);
+        sessionExpiresAt = Number(expiresAt) || (Date.now() + 30 * 86400000);
+        if (persist !== false) storageSet({ sessionToken, expiresAt: sessionExpiresAt });
+      },
+      hasSavedSession: () => !!sessionToken,
+      getSessionExpiry: () => sessionExpiresAt,
+      loadScript,
+      demoInfo: null,
+    };
     let send;
     const post = async (url, body) => {
       const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(body), redirect: 'follow', credentials: 'omit' });
@@ -50,7 +92,11 @@
         if (!r.ok) throw new Error('The LOCAL MOCK server is not running. Start it with npm run demo.');
         client.demoInfo = await r.json();
       };
-      await client.refresh();
+      try { await client.refresh(); }
+      catch (e) {
+        if (!sessionToken) throw e;
+        client.demoInfo = { dummy: true, users: [] };
+      }
       client.reset = () => fetch(LOCAL + 'reset', { method: 'POST' });
       send = (body) => post(LOCAL + 'api', body);
     } else if (mode === 'live') {
@@ -58,11 +104,25 @@
     } else {
       send = async () => ({ ok: false, error: { code: 'unconfigured', message: 'This app is not configured yet.' } });
     }
-    client.call = async (action, params) => {
+    client.call = async (action, params, opts) => {
+      const useId = opts && opts.useIdToken;
+      const payload = (!useId && sessionToken)
+        ? { sessionToken, action, params: params || {} }
+        : { idToken: token, action, params: params || {} };
       let res;
-      try { res = await send({ idToken: token, action, params: params || {} }); }
+      try { res = await send(payload); }
       catch (e) { res = { ok: false, error: { code: 'network', message: 'Could not reach the server. Check your connection and try again.' } }; }
-      if (!res.ok) { const err = new Error(res.error.message); err.code = res.error.code; throw err; }
+      if (!res.ok) {
+        if (res.error && res.error.code === 'unauthenticated' && payload.sessionToken && payload.sessionToken === sessionToken) client.setSession(null);
+        const err = new Error(res.error.message); err.code = res.error.code; throw err;
+      }
+      /* Keep the fixed expiry issued by the server; activity must not extend it past the absolute limit. */
+      if (payload.sessionToken && payload.sessionToken === sessionToken && action === 'me' &&
+          res.data && Number.isFinite(res.data.sessionExpiresAt)) {
+        sessionExpiresAt = res.data.sessionExpiresAt;
+        const stored = storageGet();
+        if (stored && stored.sessionToken === sessionToken) storageSet({ sessionToken, expiresAt: sessionExpiresAt });
+      }
       return res.data;
     };
     return client;
